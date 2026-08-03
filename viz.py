@@ -86,6 +86,7 @@ class TraceState:
         self.scene_piece_positions = {}
         self.board_piece_positions = {}
         self.board_buffer_piece_slots = {}
+        self.straightened_piece_ids = set()
 
     def copy(self):
         other = TraceState(self.run_dir, self.pieces, self.scene)
@@ -117,6 +118,7 @@ class TraceState:
         other.scene_piece_positions = dict(self.scene_piece_positions)
         other.board_piece_positions = dict(self.board_piece_positions)
         other.board_buffer_piece_slots = dict(self.board_buffer_piece_slots)
+        other.straightened_piece_ids = set(self.straightened_piece_ids)
         return other
 
     def apply(self, ev: dict, auto_scroll: bool = True):
@@ -205,6 +207,7 @@ class TraceState:
             self.last_accepted = data
             self.last_rejected = None
         elif typ == "rotation_applied":
+            self.straightened_piece_ids.add(int(data["piece_id"]))
             self.rot_by_piece[data["piece_id"]] = data.get("to_rot", 0)
         elif typ == "robot_place_started":
             self.current_piece = None
@@ -213,6 +216,7 @@ class TraceState:
             self.component_by_piece = {}
             self.rot_by_piece = {}
             self.solve_taken_piece_ids = set()
+            self.straightened_piece_ids = set()
             self.placements_are_display_coords = True
         elif typ == "piece_placed":
             gp = data["grid_pos"]
@@ -224,6 +228,7 @@ class TraceState:
                 for key in ("corners", "borders", "inners"):
                     self.baskets[key] = [x for x in self.baskets.get(key, []) if int(x) != int(pid)]
                 self.baskets["counts"] = {key: len(self.baskets.get(key, [])) for key in ("corners", "borders", "inners")}
+            self.straightened_piece_ids.add(int(pid))
             self.board_piece_positions.pop(pid, None)
             self.board_buffer_piece_slots.pop(pid, None)
             self.placements[pid] = (gp["row"], gp["col"], gp["rot"])
@@ -1911,7 +1916,8 @@ def color_to_qcolor(color):
 def piece_pixmap_and_path(state: TraceState, pid: int):
     piece = state.pieces[pid]
     scale, ox, oy = scene_panel_transform(state)
-    crop, alpha = piece_object_image(state, pid, upright=False)
+    straightened = int(pid) in getattr(state, "straightened_piece_ids", set())
+    crop, alpha = piece_object_image(state, pid, upright=straightened)
     h, w = crop.shape[:2]
     sw, sh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
     crop_small = cv2.resize(crop, (sw, sh), interpolation=cv2.INTER_AREA)
@@ -1928,18 +1934,28 @@ def piece_pixmap_and_path(state: TraceState, pid: int):
 
     x0, y0, _x1, _y1, pts = piece_bbox_with_pad(state, piece)
     path = QPainterPath()
-    local = (pts - np.array([x0, y0], dtype=np.float32)) * scale
-    if rot == 1:
-        local = np.column_stack([local[:, 1], sw - local[:, 0]])
-    elif rot == 2:
-        local = np.column_stack([sw - local[:, 0], sh - local[:, 1]])
-    elif rot == 3:
-        local = np.column_stack([sh - local[:, 1], local[:, 0]])
-    if len(local):
-        path.moveTo(float(local[0][0]), float(local[0][1]))
-        for pt in local[1:]:
-            path.lineTo(float(pt[0]), float(pt[1]))
-        path.closeSubpath()
+    if straightened:
+        alpha_path = (alpha_small > 24).astype(np.uint8) * 255
+        contours, _ = cv2.findContours(alpha_path, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if contours:
+            contour = max(contours, key=cv2.contourArea).reshape(-1, 2)
+            path.moveTo(float(contour[0][0]), float(contour[0][1]))
+            for pt in contour[1:]:
+                path.lineTo(float(pt[0]), float(pt[1]))
+            path.closeSubpath()
+    else:
+        local = (pts - np.array([x0, y0], dtype=np.float32)) * scale
+        if rot == 1:
+            local = np.column_stack([local[:, 1], sw - local[:, 0]])
+        elif rot == 2:
+            local = np.column_stack([sw - local[:, 0], sh - local[:, 1]])
+        elif rot == 3:
+            local = np.column_stack([sh - local[:, 1], local[:, 0]])
+        if len(local):
+            path.moveTo(float(local[0][0]), float(local[0][1]))
+            for pt in local[1:]:
+                path.lineTo(float(pt[0]), float(pt[1]))
+            path.closeSubpath()
     x = MARGIN + int(round(x0 * scale + ox))
     y = TOP_Y + int(round(y0 * scale + oy))
     return pixmap, path, x, y
@@ -2202,6 +2218,8 @@ class LiveTraceWindow:
         self.state = TraceState(run_dir, pieces, scene)
         self.window = FrameWindow(f"{WIN} live")
         self.window.show()
+        self.window.raise_()
+        self.window.activateWindow()
         self.window.show_frame(render_frame(self.state))
         self.app.processEvents()
 
@@ -2293,6 +2311,9 @@ class TraceViewer(FrameWindow):
         self.drag_pos = None
         self.drag_thumb = 72
         self.drag_origin = None
+        self.pending_drag_piece_id = None
+        self.pending_drag_start = None
+        self.pending_drag_origin = None
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.on_timer)
         self.timer.start(self.animation_ms)
@@ -2305,13 +2326,18 @@ class TraceViewer(FrameWindow):
         self.delay_ms = delay_ms
 
     def display_state(self):
-        drag = None
         state = self.state
         if self.drag_piece_id is not None and self.drag_pos is not None:
-            drag = (self.drag_piece_id, self.drag_pos[0], self.drag_pos[1], self.drag_thumb)
             state = self.state.copy()
-            state.basketed_piece_ids.add(int(self.drag_piece_id))
-        self.show_frame(render_frame(state, drag_overlay=drag), state)
+            pid = int(self.drag_piece_id)
+            pixmap, _path, _old_x, _old_y = piece_pixmap_and_path(state, pid)
+            state.scene_piece_positions[pid] = (
+                int(self.drag_pos[0] - pixmap.width() / 2),
+                int(self.drag_pos[1] - pixmap.height() / 2),
+            )
+            state.board_piece_positions.pop(pid, None)
+            state.board_buffer_piece_slots.pop(pid, None)
+        self.show_frame(render_frame(state), state)
 
     def display_prompt(self):
         if self.prompt_state is not None:
@@ -2334,6 +2360,9 @@ class TraceViewer(FrameWindow):
         self.drag_piece_id = None
         self.drag_pos = None
         self.drag_origin = None
+        self.pending_drag_piece_id = None
+        self.pending_drag_start = None
+        self.pending_drag_origin = None
         self.display_state()
 
     def step_forward(self):
@@ -2526,6 +2555,28 @@ class TraceViewer(FrameWindow):
             self.display_state()
             return
         pid = int(pid)
+        if pid not in self.state.straightened_piece_ids:
+            old_pixmap, _old_path, old_x, old_y = piece_pixmap_and_path(self.state, pid)
+            old_x, old_y = self.state.scene_piece_positions.get(pid, (old_x, old_y))
+            old_center = (old_x + old_pixmap.width() / 2, old_y + old_pixmap.height() / 2)
+
+            self.state.straightened_piece_ids.add(pid)
+            self.state.rot_by_piece[pid] = 0
+            if pid in self.state.placements:
+                row, col, _rot = self.state.placements[pid]
+                self.state.placements[pid] = (row, col, 0)
+            elif pid not in self.state.board_piece_positions:
+                new_pixmap, _new_path, _new_x, _new_y = piece_pixmap_and_path(self.state, pid)
+                self.state.scene_piece_positions[pid] = (
+                    int(old_center[0] - new_pixmap.width() / 2),
+                    int(old_center[1] - new_pixmap.height() / 2),
+                )
+            self.state.current_piece = pid
+            self.state.history.append(("warn", f"[{len(self.state.history):03d}] Parca {pid} diklestirildi."))
+            self.state.history_scroll = 0
+            self.display_state()
+            return
+
         old_rot = int(self.state.rot_by_piece.get(pid, 0)) % 4
         new_rot = (old_rot + 1) % 4
         self.state.rot_by_piece[pid] = new_rot
@@ -2629,6 +2680,31 @@ class TraceViewer(FrameWindow):
             if old_buffer_slot is not None:
                 self.state.board_buffer_piece_slots[pid] = int(old_buffer_slot)
 
+    def begin_pending_drag(self, x: float, y: float):
+        if self.pending_drag_piece_id is None or self.pending_drag_origin is None:
+            return
+        pid = int(self.pending_drag_piece_id)
+        origin = self.pending_drag_origin
+        if origin[0] == "scene" and pid not in self.state.straightened_piece_ids:
+            self.state.straightened_piece_ids.add(pid)
+            self.state.rot_by_piece[pid] = 0
+            self.state.history.append(("warn", f"[{len(self.state.history):03d}] Parca {pid} diklestirildi."))
+            self.state.history_scroll = 0
+        if origin[0] == "board_grid":
+            self.state.placements.pop(pid, None)
+            self.state.component_by_piece.pop(pid, None)
+        elif origin[0] == "board_free":
+            self.state.board_piece_positions.pop(pid, None)
+            self.state.board_buffer_piece_slots.pop(pid, None)
+            self.state.component_by_piece.pop(pid, None)
+        self.drag_piece_id = pid
+        self.drag_pos = (x, y)
+        self.drag_thumb = scene_piece_thumb_size(self.state)
+        self.drag_origin = origin
+        self.pending_drag_piece_id = None
+        self.pending_drag_start = None
+        self.pending_drag_origin = None
+
     def mousePressEvent(self, event):
         if event.button() != Qt.LeftButton or self.basket_playing:
             super().mousePressEvent(event)
@@ -2636,6 +2712,7 @@ class TraceViewer(FrameWindow):
         x, y = self.canvas_pos_from_event(event)
         target = self.prompt_state if self.waiting_basket and self.prompt_state is not None else self.state
         pid = scene_hit_test(target, x, y)
+        origin = None
         if pid is None:
             board_hit = self.board_piece_at(x, y) if target is self.state else None
             if board_hit is None:
@@ -2644,25 +2721,18 @@ class TraceViewer(FrameWindow):
             pid, row, col, rot = board_hit
             old_board_pos = self.state.board_piece_positions.get(pid)
             old_buffer_slot = self.state.board_buffer_piece_slots.get(pid)
-            self.state.placements.pop(pid, None)
-            self.state.board_piece_positions.pop(pid, None)
-            self.state.board_buffer_piece_slots.pop(pid, None)
-            self.state.component_by_piece.pop(pid, None)
-            self.drag_piece_id = int(pid)
-            self.drag_pos = (x, y)
-            self.drag_thumb = scene_piece_thumb_size(self.state)
             if old_board_pos is not None:
-                self.drag_origin = ("board_free", old_board_pos[0], old_board_pos[1], rot, old_buffer_slot)
+                origin = ("board_free", old_board_pos[0], old_board_pos[1], rot, old_buffer_slot)
             else:
-                self.drag_origin = ("board_grid", row, col, rot)
-            self.auto = False
+                origin = ("board_grid", row, col, rot)
         else:
             if target is self.state and pid not in self.state.placements:
-                self.drag_piece_id = int(pid)
-                self.drag_pos = (x, y)
-                self.drag_thumb = scene_piece_thumb_size(self.state)
-                self.drag_origin = ("scene",)
-                self.auto = False
+                origin = ("scene",)
+        if origin is not None and target is self.state:
+            self.pending_drag_piece_id = int(pid)
+            self.pending_drag_start = (x, y)
+            self.pending_drag_origin = origin
+            self.auto = False
         target.current_piece = pid
         target.current_edge = None
         target.last_event = {
@@ -2680,14 +2750,30 @@ class TraceViewer(FrameWindow):
             self.display_state()
 
     def mouseMoveEvent(self, event):
+        x, y = self.canvas_pos_from_event(event)
+        if self.drag_piece_id is None and self.pending_drag_piece_id is not None:
+            sx, sy = self.pending_drag_start or (x, y)
+            if math.hypot(x - sx, y - sy) >= 6:
+                self.begin_pending_drag(x, y)
+            else:
+                return
         if self.drag_piece_id is None:
             super().mouseMoveEvent(event)
             return
-        self.drag_pos = self.canvas_pos_from_event(event)
+        self.drag_pos = (x, y)
         self.display_state()
 
     def mouseReleaseEvent(self, event):
-        if event.button() != Qt.LeftButton or self.drag_piece_id is None:
+        if event.button() != Qt.LeftButton:
+            super().mouseReleaseEvent(event)
+            return
+        if self.drag_piece_id is None:
+            if self.pending_drag_piece_id is not None:
+                self.pending_drag_piece_id = None
+                self.pending_drag_start = None
+                self.pending_drag_origin = None
+                self.display_state()
+                return
             super().mouseReleaseEvent(event)
             return
         x, y = self.canvas_pos_from_event(event)
@@ -2716,6 +2802,8 @@ class TraceViewer(FrameWindow):
             self.state.scene_piece_positions.pop(pid, None)
             self.state.board_piece_positions[pid] = (sx, sy)
             self.state.board_buffer_piece_slots[pid] = int(target_buffer)
+            self.state.straightened_piece_ids.add(pid)
+            self.state.rot_by_piece[pid] = int(self.state.rot_by_piece.get(pid, 0)) % 4
             self.state.current_piece = pid
             self.state.history.append(("info", f"[{len(self.state.history):03d}] Parca {pid} buffer {target_buffer + 1}'e kondu."))
             self.state.history_scroll = 0
@@ -2739,6 +2827,7 @@ class TraceViewer(FrameWindow):
             self.state.scene_piece_positions.pop(pid, None)
             self.state.board_piece_positions.pop(pid, None)
             self.state.board_buffer_piece_slots.pop(pid, None)
+            self.state.straightened_piece_ids.add(pid)
 
             rot = int(self.state.rot_by_piece.get(pid, 0))
             ev = {
@@ -2752,7 +2841,7 @@ class TraceViewer(FrameWindow):
                 },
             }
             self.state.apply(ev)
-            self.state.current_piece = None
+            self.state.current_piece = pid
             self.state.current_edge = None
             self.display_state()
             return
@@ -2817,6 +2906,8 @@ def play_qt(run_dir: str, events: list[dict], pieces: dict, scene: np.ndarray, s
     app = qt_app()
     viewer = TraceViewer(run_dir, events, pieces, scene, start)
     viewer.show()
+    viewer.raise_()
+    viewer.activateWindow()
     app.exec()
 
 

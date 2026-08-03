@@ -1,9 +1,9 @@
 """
 Kare puzzle uretici: varsayilan karo 9 iskambil karti.
 
-Bu asama jigsaw sekli kullanmaz. Parcalar karedir, sahneye 0/90/180/270
-derece dondurulerek dagitilir. Amac, segmentasyon + renk surekliligiyle
-grid yerlestirmeyi canli izlenebilir hale getirmektir.
+Bu asama jigsaw sekli kullanmaz. Parcalar karedir, sahneye 0-360 derece
+arasinda rastgele dondurulerek dagitilir. Amac, segmentasyon + renk
+surekliligiyle grid yerlestirmeyi canli izlenebilir hale getirmektir.
 """
 
 from __future__ import annotations
@@ -73,11 +73,23 @@ def make_card(size=600, seed=0):
     return img
 
 
-def rotate_rgba_90(rgba, turns):
-    turns %= 4
-    if turns == 0:
-        return rgba.copy()
-    return np.ascontiguousarray(np.rot90(rgba, k=turns))
+def rotate_rgba(rgba, deg):
+    h, w = rgba.shape[:2]
+    diag = int(math.ceil(math.hypot(w, h)))
+    canvas = np.zeros((diag, diag, 4), np.uint8)
+    ox = (diag - w) // 2
+    oy = (diag - h) // 2
+    canvas[oy:oy + h, ox:ox + w] = rgba
+    center = (diag / 2, diag / 2)
+    M = cv2.getRotationMatrix2D(center, float(deg), 1.0)
+    return cv2.warpAffine(
+        canvas,
+        M,
+        (diag, diag),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=(0, 0, 0, 0),
+    )
 
 
 def cut_square_pieces(img, rows=3, cols=3):
@@ -105,8 +117,8 @@ def scatter(pieces, rng, bg=(60, 90, 40), pad=38):
     rows_grid = int(math.ceil(n / cols_grid))
     rotated = []
     for p in pieces:
-        turns = int(rng.integers(0, 4))
-        rotated.append((p, turns, rotate_rgba_90(p["rgba"], turns)))
+        angle = float(rng.uniform(0.0, 360.0))
+        rotated.append((p, angle, rotate_rgba(p["rgba"], angle)))
 
     cell = max(max(r.shape[:2]) for _, _, r in rotated) + pad
     W, H = cols_grid * cell, rows_grid * cell
@@ -115,7 +127,7 @@ def scatter(pieces, rng, bg=(60, 90, 40), pad=38):
 
     truth = []
     for slot, idx in enumerate(rng.permutation(n)):
-        p, turns, rimg = rotated[idx]
+        p, angle, rimg = rotated[idx]
         gr, gc = divmod(slot, cols_grid)
         hh, ww = rimg.shape[:2]
         jx = int(rng.integers(-pad // 4, pad // 4 + 1))
@@ -132,8 +144,8 @@ def scatter(pieces, rng, bg=(60, 90, 40), pad=38):
             "col": int(p["col"]),
             "edges": [0, 0, 0, 0],
             "seams": p["seams"],
-            "rotation_deg": int(turns * 90),
-            "rotation_quarter": turns,
+            "rotation_deg": round(angle, 3),
+            "rotation_quarter": None,
             "scene_xy": [int(x + ww / 2), int(y + hh / 2)],
         })
     return scene, truth
