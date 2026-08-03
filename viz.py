@@ -67,13 +67,13 @@ class TraceState:
         self.placements = {}
         self.component_by_piece = {}
         self.rot_by_piece = {}
-        self.mode = None
-        self.rows = None
-        self.cols = None
+        self.puzzle_meta = load_puzzle_meta(run_dir)
+        self.mode = self.puzzle_meta.get("mode")
+        self.rows = self.puzzle_meta.get("rows")
+        self.cols = self.puzzle_meta.get("cols")
         self.history = []
         self.history_scroll = 0
         self.best_digit = None
-        self.puzzle_meta = load_puzzle_meta(run_dir)
         self.baskets = None
         self.basket_total_counts = {}
         self.thumb_cache = {}
@@ -274,6 +274,10 @@ def load_puzzle_meta(run_dir: str):
     except (OSError, json.JSONDecodeError):
         return {}
     return {
+        "mode": puzzle.get("mode"),
+        "rows": int(puzzle.get("rows", 0) or 0) or None,
+        "cols": int(puzzle.get("cols", 0) or 0) or None,
+        "piece_count": int(puzzle.get("piece_count", 0) or 0) or None,
         "piece_width": int(puzzle.get("piece_width", 128)),
         "piece_height": int(puzzle.get("piece_height", 128)),
     }
